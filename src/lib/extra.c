@@ -426,3 +426,72 @@ int apmon_upstream_from_wan(int up, int has_default, int has_master, int bridge_
 	}
 	return 1;
 }
+
+int apmon_classify_port(int arphrd, int is_wireless, const char *devtype,
+			const char *link_kind, int has_device)
+{
+	if (arphrd != 1 || is_wireless) {
+		return APMON_PORT_SKIP;
+	}
+	if (devtype != NULL && devtype[0] != '\0') {
+		if (strcmp(devtype, "dsa") == 0) {
+			return APMON_PORT_WIRED;
+		}
+		if (strcmp(devtype, "vlan") == 0) {
+			return APMON_PORT_VLAN;
+		}
+		return APMON_PORT_SKIP;
+	}
+	if (link_kind != NULL && link_kind[0] != '\0') {
+		if (strcmp(link_kind, "dsa") == 0) {
+			return APMON_PORT_WIRED;
+		}
+		if (strcmp(link_kind, "vlan") == 0) {
+			return APMON_PORT_VLAN;
+		}
+		return APMON_PORT_SKIP;
+	}
+	return has_device ? APMON_PORT_WIRED : APMON_PORT_SKIP;
+}
+
+int apmon_client_prefer_new(int same_node, int cur_active, int cur_is_wifi, int cur_shared,
+			    int64_t cur_last_seen, int new_is_wifi, int new_shared,
+			    int64_t new_last_seen, int64_t now_ms, int64_t stale_timeout_ms)
+{
+	if (same_node) {
+		/* A wired sighting from the same node never replaces an active Wi-Fi entry */
+		if (cur_is_wifi && !new_is_wifi && cur_active) {
+			return 0;
+		}
+		return 1;
+	}
+
+	/* Wi-Fi beats wired while the Wi-Fi entry is active or within the stale timeout */
+	if (cur_is_wifi && !new_is_wifi) {
+		if (cur_active || (now_ms - cur_last_seen < stale_timeout_ms)) {
+			return 0;
+		}
+		return 1;
+	}
+	if (!cur_is_wifi && new_is_wifi) {
+		return 1;
+	}
+
+	/* An inactive (stale) entry yields to an active sighting from another node */
+	if (!cur_active) {
+		return 1;
+	}
+
+	/* Both wired and active: a non-shared port beats a shared port */
+	if (!cur_is_wifi && !new_is_wifi) {
+		if (!cur_shared && new_shared) {
+			return 0;
+		}
+		if (cur_shared && !new_shared) {
+			return 1;
+		}
+	}
+
+	/* Same class: freshest sighting wins */
+	return new_last_seen >= cur_last_seen;
+}

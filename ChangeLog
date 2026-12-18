@@ -5,6 +5,8 @@ apmond (2.0.1beta)
   * Change - a sender falls back to the lan IPv4 gateway only after two failed ULA sends in a row, so a single miss such as a collector restart keeps it on the ULA. PKG_RELEASE 3 [bluewavenet]
   * Change - on a node that is not the collector, nodes, node and clients say so: JSON adds role, collector and note (still valid JSON), -t prints one line naming the collector; node answers with the hint instead of "not found". Fix - "apmond status" on a sender printed the two-line sender summary after the JSON in JSON mode (on stderr, which a terminal shows right after the JSON); it is now printed only with -t. PKG_RELEASE 4 [bluewavenet]
 
+  * Add - automatic wired-client detection across all bridges: scans every bridge's fdb for physical ethernet/DSA client ports (skipping Wi-Fi/mesh, tunnels such as vxlan/gre, virtual ports, local entries and the uplink port where the default gateway MAC is learned), marks ports seeing another apmond node as shared, adds collector merge rules (wifi > wired, never list any apmond node MAC, non-shared > shared > freshest), and adds optional list wired_port / list wired_ignore_port uci overrides. PKG_RELEASE 5 [bluewavenet]
+
  -- Rob White <rob@blue-wave.net>  TODO-DATE
 
 apmond (2.0.0)

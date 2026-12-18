@@ -1274,6 +1274,68 @@ static void test_nl80211(void)
 	CHECK(apmon_nl80211_parse_iface(n.b, n.len, &ifc) == 0 && ifc.radio_mask == 0, "radio: no mask attribute -> 0");
 }
 
+
+static void test_wired_ports_and_merge(void)
+{
+	/* Port classification: physical ethernet, DSA, VLAN, wireless, tunnels, virtual */
+	CHECK(apmon_classify_port(1, 0, "", "", 1) == APMON_PORT_WIRED,
+	      "port: plain physical ethernet (e.g. wan, eth0)");
+	CHECK(apmon_classify_port(1, 0, "dsa", "dsa", 1) == APMON_PORT_WIRED,
+	      "port: DSA switch port (e.g. lan1, lan2)");
+	CHECK(apmon_classify_port(1, 0, "dsa", "", 1) == APMON_PORT_WIRED,
+	      "port: DSA via DEVTYPE alone");
+	CHECK(apmon_classify_port(1, 0, "vlan", "vlan", 0) == APMON_PORT_VLAN,
+	      "port: 802.1Q VLAN needs lower-device check");
+	CHECK(apmon_classify_port(1, 1, "wlan", "", 1) == APMON_PORT_SKIP,
+	      "port: wireless AP/mesh with phy80211 skipped");
+	CHECK(apmon_classify_port(1, 0, "wlan", "", 1) == APMON_PORT_SKIP,
+	      "port: DEVTYPE=wlan skipped even without phy80211");
+	CHECK(apmon_classify_port(1, 0, "vxlan", "vxlan", 0) == APMON_PORT_SKIP,
+	      "port: vxlan skipped");
+	CHECK(apmon_classify_port(1, 0, "", "gretap", 0) == APMON_PORT_SKIP,
+	      "port: gretap skipped");
+	CHECK(apmon_classify_port(1, 0, "", "ip6gretap", 0) == APMON_PORT_SKIP,
+	      "port: ip6gretap skipped");
+	CHECK(apmon_classify_port(1, 0, "", "geneve", 0) == APMON_PORT_SKIP,
+	      "port: geneve skipped");
+	CHECK(apmon_classify_port(1, 0, "", "veth", 0) == APMON_PORT_SKIP,
+	      "port: veth skipped");
+	CHECK(apmon_classify_port(1, 0, "bridge", "bridge", 0) == APMON_PORT_SKIP,
+	      "port: nested bridge skipped");
+	CHECK(apmon_classify_port(1, 0, "", "", 0) == APMON_PORT_SKIP,
+	      "port: virtual device without hardware parent (e.g. tap0) skipped");
+	CHECK(apmon_classify_port(772, 0, "", "", 1) == APMON_PORT_SKIP,
+	      "port: non-ethernet arphrd skipped");
+	CHECK(apmon_classify_port(65534, 0, "", "wireguard", 0) == APMON_PORT_SKIP,
+	      "port: wireguard skipped");
+
+	/* Collector merge rules: wifi > wired, non-shared > shared, freshest wins */
+	CHECK(apmon_client_prefer_new(0, 1, 1, 0, 1000, 0, 0, 2000, 2000, 600000) == 0,
+	      "merge: active wifi beats fresher non-shared wired");
+	CHECK(apmon_client_prefer_new(0, 0, 1, 0, 1000, 0, 0, 2000, 2000, 600000) == 0,
+	      "merge: recent wifi within stale timeout beats wired");
+	CHECK(apmon_client_prefer_new(0, 0, 1, 0, 1000, 0, 0, 700000, 700000, 600000) == 1,
+	      "merge: wired replaces expired wifi");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 0, 2000, 1, 0, 1000, 2000, 600000) == 1,
+	      "merge: wifi beats active non-shared wired");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 0, 1000, 0, 1, 2000, 2000, 600000) == 0,
+	      "merge: active non-shared wired beats fresher shared wired");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 1, 2000, 0, 0, 1000, 2000, 600000) == 1,
+	      "merge: non-shared wired beats fresher shared wired");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 0, 1000, 0, 0, 2000, 2000, 600000) == 1,
+	      "merge: both non-shared wired, fresher wins");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 0, 2000, 0, 0, 1000, 2000, 600000) == 0,
+	      "merge: both non-shared wired, older loses");
+	CHECK(apmon_client_prefer_new(0, 1, 0, 1, 1000, 0, 1, 2000, 2000, 600000) == 1,
+	      "merge: both shared wired, fresher wins");
+	CHECK(apmon_client_prefer_new(0, 0, 0, 0, 1000, 0, 1, 2000, 2000, 600000) == 1,
+	      "merge: inactive non-shared wired yields to active shared wired");
+	CHECK(apmon_client_prefer_new(1, 1, 1, 0, 1000, 0, 0, 2000, 2000, 600000) == 0,
+	      "merge: same node wired does not replace active wifi");
+	CHECK(apmon_client_prefer_new(1, 1, 0, 0, 1000, 0, 1, 2000, 2000, 600000) == 1,
+	      "merge: same node latest wired report accepted");
+}
+
 int main(void)
 {
 	printf("crypto backend: %s\n", apmon_crypto_backend());
@@ -1296,6 +1358,7 @@ int main(void)
 	test_extra();
 	test_sender_summary();
 	test_collector_pick();
+	test_wired_ports_and_merge();
 
 	printf("\n%d passed, %d failed\n", passes, failures);
 	if (failures > 0) {

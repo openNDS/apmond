@@ -16,7 +16,11 @@
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
+#include <ctype.h>
+#include <linux/neighbour.h>
+#include <linux/netlink.h>
 #include <linux/nl80211.h>
+#include <linux/rtnetlink.h>
 #include <libubox/blobmsg_json.h>
 #include <uci.h>
 
@@ -896,39 +900,6 @@ struct fdb_entry {
 	uint16_t unused;
 };
 
-static int port_name(const char *bridge, unsigned int port, char *out, size_t out_len)
-{
-	char path[512];
-	char line[32];
-	struct dirent *de;
-	DIR *d;
-	int found = -1;
-
-	snprintf(path, sizeof(path), "/sys/class/net/%s/brif", bridge);
-	d = opendir(path);
-	if (d == NULL) {
-		return -1;
-	}
-
-	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.') {
-			continue;
-		}
-		snprintf(path, sizeof(path), "/sys/class/net/%s/brif/%s/port_no", bridge, de->d_name);
-		if (read_line(path, line, sizeof(line)) != 0) {
-			continue;
-		}
-		if ((unsigned int)strtoul(line, NULL, 0) == port && strlen(de->d_name) < out_len) {
-			memcpy(out, de->d_name, strlen(de->d_name) + 1);
-			found = 0;
-			break;
-		}
-	}
-
-	closedir(d);
-	return found;
-}
-
 static int is_wifi_mac_or_if(struct wifi_macs *macs, const char *mac, const char *port)
 {
 	int i;
@@ -1121,77 +1092,798 @@ static int link_speed(const char *ifname, uint64_t now_ms)
 	return slot->speed;
 }
 
-static int is_wireless_port(const char *port)
-{
-	char path[128];
-	struct stat st;
+/* ---------- wired clients: multi-bridge discovery, port classification, uplink & shared ---------- */
 
-	if (port[0] == '\0') {
-		return 0;
-	}
-	snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", port);
-	if (stat(path, &st) == 0) {
-		return 1;
+#define MAX_MAC_SET 128
+#define MAX_LINK_KINDS 128
+#define MAX_GW_ROUTES 32
+#define MAX_GW_MACS 32
+#define MAX_BRIDGE_PORTS 64
+
+struct mac_set {
+	char mac[MAX_MAC_SET][18];
+	int count;
+};
+
+static int mac_set_has(const struct mac_set *set, const char *mac)
+{
+	int i;
+
+	for (i = 0; i < set->count; i++) {
+		if (strcmp(set->mac[i], mac) == 0) {
+			return 1;
+		}
 	}
 	return 0;
 }
 
-static void add_wired(struct apmond *a, struct apmon_json *clients, uint64_t now_ms, struct wifi_macs *macs)
+static void mac_set_add(struct mac_set *set, const char *mac)
 {
-	char bridge[32];
+	if (mac == NULL || strlen(mac) != 17 || set->count >= MAX_MAC_SET) {
+		return;
+	}
+	if (mac_set_has(set, mac)) {
+		return;
+	}
+	snprintf(set->mac[set->count], 18, "%s", mac);
+	set->count++;
+}
+
+static void collect_local_macs(struct apmond *a, struct mac_set *local)
+{
+	DIR *d;
+	struct dirent *de;
+
+	local->count = 0;
+	if (a->id_str[0] != '\0') {
+		mac_set_add(local, a->id_str);
+	}
+
+	d = opendir("/sys/class/net");
+	if (d == NULL) {
+		return;
+	}
+	while ((de = readdir(d)) != NULL) {
+		char path[320];
+		char line[32];
+		uint8_t raw[APMON_ID_LEN];
+		char mac[18];
+		int all_zero = 1;
+		int i;
+
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		snprintf(path, sizeof(path), "/sys/class/net/%s/address", de->d_name);
+		if (read_line(path, line, sizeof(line)) != 0 || strlen(line) != 17) {
+			continue;
+		}
+		if (apmon_mac_parse(line, raw) != 0) {
+			continue;
+		}
+		for (i = 0; i < APMON_ID_LEN; i++) {
+			if (raw[i] != 0) {
+				all_zero = 0;
+				break;
+			}
+		}
+		if (all_zero || (raw[0] & 0x01) != 0) {
+			continue;
+		}
+		apmon_mac_format(raw, mac);
+		mac_set_add(local, mac);
+	}
+	closedir(d);
+}
+
+struct link_kind_entry {
+	char ifname[IFNAMSIZ];
+	char kind[32];
+};
+
+struct link_kinds {
+	struct link_kind_entry entries[MAX_LINK_KINDS];
+	int count;
+};
+
+static const char *link_kind_find(const struct link_kinds *lk, const char *ifname)
+{
+	int i;
+
+	for (i = 0; i < lk->count; i++) {
+		if (strcmp(lk->entries[i].ifname, ifname) == 0) {
+			return lk->entries[i].kind;
+		}
+	}
+	return "";
+}
+
+static void rtnetlink_link_kinds(struct link_kinds *lk)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct ifinfomsg ifi;
+	} req;
+	struct sockaddr_nl sa;
+	char buf[16384];
+	int fd;
+	int done = 0;
+
+	lk->count = 0;
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0) {
+		return;
+	}
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.nh.nlmsg_type = RTM_GETLINK;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.ifi.ifi_family = AF_UNSPEC;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return;
+	}
+
+	while (!done) {
+		struct nlmsghdr *nh;
+		ssize_t got = recv(fd, buf, sizeof(buf), 0);
+		int left;
+
+		if (got <= 0) {
+			break;
+		}
+		left = (int)got;
+		for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, left); nh = NLMSG_NEXT(nh, left)) {
+			struct ifinfomsg *ifi;
+			struct rtattr *rta;
+			int rlen;
+			char name[IFNAMSIZ] = "";
+			char kind[32] = "";
+
+			if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+				done = 1;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWLINK) {
+				continue;
+			}
+			ifi = NLMSG_DATA(nh);
+			rlen = (int)IFLA_PAYLOAD(nh);
+			for (rta = IFLA_RTA(ifi); RTA_OK(rta, rlen); rta = RTA_NEXT(rta, rlen)) {
+				if (rta->rta_type == IFLA_IFNAME) {
+					snprintf(name, sizeof(name), "%s", (const char *)RTA_DATA(rta));
+				} else if (rta->rta_type == IFLA_LINKINFO) {
+					struct rtattr *sub;
+					int slen = (int)RTA_PAYLOAD(rta);
+
+					for (sub = RTA_DATA(rta); RTA_OK(sub, slen); sub = RTA_NEXT(sub, slen)) {
+						if (sub->rta_type == IFLA_INFO_KIND) {
+							snprintf(kind, sizeof(kind), "%s",
+								 (const char *)RTA_DATA(sub));
+						}
+					}
+				}
+			}
+			if (name[0] != '\0' && kind[0] != '\0' && lk->count < MAX_LINK_KINDS) {
+				snprintf(lk->entries[lk->count].ifname, IFNAMSIZ, "%s", name);
+				snprintf(lk->entries[lk->count].kind, 32, "%s", kind);
+				lk->count++;
+			}
+		}
+	}
+	close(fd);
+}
+
+static void read_uevent_devtype(const char *ifname, char *out, size_t out_len)
+{
 	char path[128];
-	char *dot;
-	struct fdb_entry e;
+	char line[128];
 	FILE *f;
 
-	/* br-lan.10 (VLAN subinterface on a vlan_filtering bridge) -> br-lan */
-	snprintf(bridge, sizeof(bridge), "%s", a->cfg.device);
-	dot = strchr(bridge, '.');
+	out[0] = '\0';
+	snprintf(path, sizeof(path), "/sys/class/net/%s/uevent", ifname);
+	f = fopen(path, "r");
+	if (f == NULL) {
+		return;
+	}
+	while (fgets(line, sizeof(line), f) != NULL) {
+		if (strncmp(line, "DEVTYPE=", 8) == 0) {
+			size_t n;
+
+			snprintf(out, out_len, "%s", line + 8);
+			n = strlen(out);
+			while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) {
+				out[n - 1] = '\0';
+				n--;
+			}
+			break;
+		}
+	}
+	fclose(f);
+}
+
+static int resolve_vlan_lower(const char *port, char *out, size_t out_len)
+{
+	char path[128];
+	struct dirent *de;
+	DIR *d;
+	FILE *f;
+	const char *dot;
+
+	out[0] = '\0';
+	snprintf(path, sizeof(path), "/sys/class/net/%s", port);
+	d = opendir(path);
+	if (d != NULL) {
+		while ((de = readdir(d)) != NULL) {
+			if (strncmp(de->d_name, "lower_", 6) == 0 && de->d_name[6] != '\0') {
+				snprintf(out, out_len, "%s", de->d_name + 6);
+				closedir(d);
+				return 0;
+			}
+		}
+		closedir(d);
+	}
+
+	snprintf(path, sizeof(path), "/proc/net/vlan/%s", port);
+	f = fopen(path, "r");
+	if (f != NULL) {
+		char line[256];
+
+		while (fgets(line, sizeof(line), f) != NULL) {
+			char *dev = strstr(line, "Device:");
+
+			if (dev != NULL) {
+				if (sscanf(dev + 7, "%15s", out) == 1) {
+					fclose(f);
+					return 0;
+				}
+			}
+		}
+		fclose(f);
+	}
+
+	dot = strrchr(port, '.');
+	if (dot != NULL && dot > port && (size_t)(dot - port) < out_len) {
+		memcpy(out, port, (size_t)(dot - port));
+		out[dot - port] = '\0';
+		return 0;
+	}
+	return -1;
+}
+
+static int is_wired_client_port(const char *port, const struct link_kinds *lk, int depth)
+{
+	char path[160];
+	char text[32];
+	char devtype[32];
+	struct stat st;
+	int arphrd = -1;
+	int is_wireless = 0;
+	int has_device = 0;
+	int cls;
+
+	if (port == NULL || port[0] == '\0') {
+		return 0;
+	}
+	snprintf(path, sizeof(path), "/sys/class/net/%s/type", port);
+	if (read_line(path, text, sizeof(text)) == 0) {
+		arphrd = atoi(text);
+	}
+	snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", port);
+	if (stat(path, &st) == 0) {
+		is_wireless = 1;
+	}
+	if (!is_wireless) {
+		snprintf(path, sizeof(path), "/sys/class/net/%s/wireless", port);
+		if (stat(path, &st) == 0) {
+			is_wireless = 1;
+		}
+	}
+	read_uevent_devtype(port, devtype, sizeof(devtype));
+	snprintf(path, sizeof(path), "/sys/class/net/%s/device", port);
+	if (stat(path, &st) == 0) {
+		has_device = 1;
+	}
+
+	cls = apmon_classify_port(arphrd, is_wireless, devtype, link_kind_find(lk, port), has_device);
+	if (cls == APMON_PORT_WIRED) {
+		return 1;
+	}
+	if (cls == APMON_PORT_VLAN && depth == 0) {
+		char lower[IFNAMSIZ];
+
+		if (resolve_vlan_lower(port, lower, sizeof(lower)) == 0 && strcmp(lower, port) != 0) {
+			return is_wired_client_port(lower, lk, 1);
+		}
+	}
+	return 0;
+}
+
+static int is_bridge_dev(const char *ifname)
+{
+	char path[128];
+	struct stat st;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/bridge", ifname);
+	return stat(path, &st) == 0;
+}
+
+static void dev_to_bridge(const char *ifname, char *out, size_t out_len)
+{
+	char base[IFNAMSIZ];
+	char *dot;
+
+	out[0] = '\0';
+	if (ifname == NULL || ifname[0] == '\0') {
+		return;
+	}
+	if (is_bridge_dev(ifname)) {
+		snprintf(out, out_len, "%s", ifname);
+		return;
+	}
+	snprintf(base, sizeof(base), "%s", ifname);
+	dot = strchr(base, '.');
 	if (dot != NULL) {
 		*dot = '\0';
+		if (is_bridge_dev(base)) {
+			snprintf(out, out_len, "%s", base);
+		}
 	}
+}
+
+struct gw_route_entry {
+	int oif;
+	int family;
+	uint8_t addr[16];
+	char bridge[IFNAMSIZ];
+};
+
+struct gw_mac_entry {
+	char bridge[IFNAMSIZ];
+	char mac[18];
+};
+
+struct gw_info {
+	int has_any_gateway;
+	struct gw_route_entry routes[MAX_GW_ROUTES];
+	int route_count;
+	struct gw_mac_entry gw_macs[MAX_GW_MACS];
+	int gw_mac_count;
+	struct mac_set peer_node_macs;
+};
+
+static int bridge_has_gw_route(const struct gw_info *gw, const char *bridge)
+{
+	int i;
+
+	for (i = 0; i < gw->route_count; i++) {
+		if (strcmp(gw->routes[i].bridge, bridge) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int is_gw_mac_on_bridge(const struct gw_info *gw, const char *bridge, const char *mac)
+{
+	int i;
+
+	for (i = 0; i < gw->gw_mac_count; i++) {
+		if (strcmp(gw->gw_macs[i].bridge, bridge) == 0 && strcmp(gw->gw_macs[i].mac, mac) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void dump_default_routes(int family, struct gw_info *gw)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct rtmsg rt;
+	} req;
+	struct sockaddr_nl sa;
+	char buf[8192];
+	int fd;
+	int done = 0;
+	size_t alen = (family == AF_INET) ? 4 : 16;
+
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0) {
+		return;
+	}
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	req.nh.nlmsg_type = RTM_GETROUTE;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.rt.rtm_family = (unsigned char)family;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return;
+	}
+
+	while (!done) {
+		struct nlmsghdr *nh;
+		ssize_t got = recv(fd, buf, sizeof(buf), 0);
+		int left;
+
+		if (got <= 0) {
+			break;
+		}
+		left = (int)got;
+		for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, left); nh = NLMSG_NEXT(nh, left)) {
+			struct rtmsg *rt;
+			struct rtattr *rta;
+			int rlen;
+			int oif = 0;
+			uint8_t gw_addr[16];
+			int have_gw = 0;
+			char name[IF_NAMESIZE];
+			char bridge[IFNAMSIZ];
+			int i;
+			int dup = 0;
+
+			if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+				done = 1;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWROUTE) {
+				continue;
+			}
+			rt = NLMSG_DATA(nh);
+			if (rt->rtm_type != RTN_UNICAST || rt->rtm_dst_len != 0 || rt->rtm_table == RT_TABLE_LOCAL) {
+				continue;
+			}
+			rlen = (int)RTM_PAYLOAD(nh);
+			for (rta = RTM_RTA(rt); RTA_OK(rta, rlen); rta = RTA_NEXT(rta, rlen)) {
+				if (rta->rta_type == RTA_OIF && RTA_PAYLOAD(rta) == sizeof(int)) {
+					memcpy(&oif, RTA_DATA(rta), sizeof(int));
+				} else if (rta->rta_type == RTA_GATEWAY && RTA_PAYLOAD(rta) == alen) {
+					memcpy(gw_addr, RTA_DATA(rta), alen);
+					have_gw = 1;
+				}
+			}
+			if (!have_gw || oif <= 0 || if_indextoname((unsigned int)oif, name) == NULL) {
+				continue;
+			}
+			gw->has_any_gateway = 1;
+			dev_to_bridge(name, bridge, sizeof(bridge));
+			if (bridge[0] == '\0' || gw->route_count >= MAX_GW_ROUTES) {
+				continue;
+			}
+			for (i = 0; i < gw->route_count; i++) {
+				if (gw->routes[i].oif == oif && gw->routes[i].family == family &&
+				    memcmp(gw->routes[i].addr, gw_addr, alen) == 0) {
+					dup = 1;
+					break;
+				}
+			}
+			if (!dup) {
+				gw->routes[gw->route_count].oif = oif;
+				gw->routes[gw->route_count].family = family;
+				memcpy(gw->routes[gw->route_count].addr, gw_addr, alen);
+				snprintf(gw->routes[gw->route_count].bridge, IFNAMSIZ, "%s", bridge);
+				gw->route_count++;
+			}
+		}
+	}
+	close(fd);
+}
+
+static void collect_gateways_and_peers(struct apmond *a, struct gw_info *gw)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct ndmsg ndm;
+	} req;
+	struct sockaddr_nl sa;
+	char buf[16384];
+	int fd;
+	int done = 0;
+	int coll_family = 0;
+	uint8_t coll_addr[16];
+	int have_router_ula = 0;
+	uint8_t router_ula_addr[16];
+
+	memset(gw, 0, sizeof(*gw));
+	dump_default_routes(AF_INET, gw);
+	dump_default_routes(AF_INET6, gw);
+
+	if (a->collector_addr[0] != '\0') {
+		if (inet_pton(AF_INET, a->collector_addr, coll_addr) == 1) {
+			coll_family = AF_INET;
+		} else if (inet_pton(AF_INET6, a->collector_addr, coll_addr) == 1) {
+			coll_family = AF_INET6;
+		}
+	}
+	if (a->router_ula[0] != '\0' && inet_pton(AF_INET6, a->router_ula, router_ula_addr) == 1) {
+		have_router_ula = 1;
+	}
+
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0) {
+		return;
+	}
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.nh.nlmsg_type = RTM_GETNEIGH;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.ndm.ndm_family = AF_UNSPEC;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return;
+	}
+
+	while (!done) {
+		struct nlmsghdr *nh;
+		ssize_t got = recv(fd, buf, sizeof(buf), 0);
+		int left;
+
+		if (got <= 0) {
+			break;
+		}
+		left = (int)got;
+		for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, left); nh = NLMSG_NEXT(nh, left)) {
+			struct ndmsg *ndm;
+			struct rtattr *rta;
+			int rlen;
+			const uint8_t *dst = NULL;
+			size_t dst_len = 0;
+			const uint8_t *lladdr = NULL;
+			char mac[18];
+			int i;
+
+			if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+				done = 1;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWNEIGH) {
+				continue;
+			}
+			ndm = NLMSG_DATA(nh);
+			if (ndm->ndm_family != AF_INET && ndm->ndm_family != AF_INET6) {
+				continue;
+			}
+			if ((ndm->ndm_state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)) == 0) {
+				continue;
+			}
+			rlen = (int)RTM_PAYLOAD(nh);
+			for (rta = RTM_RTA(ndm); RTA_OK(rta, rlen); rta = RTA_NEXT(rta, rlen)) {
+				if (rta->rta_type == NDA_DST) {
+					dst = RTA_DATA(rta);
+					dst_len = RTA_PAYLOAD(rta);
+				} else if (rta->rta_type == NDA_LLADDR && RTA_PAYLOAD(rta) == APMON_ID_LEN) {
+					lladdr = RTA_DATA(rta);
+				}
+			}
+			if (dst == NULL || lladdr == NULL) {
+				continue;
+			}
+			if ((ndm->ndm_family == AF_INET && dst_len != 4) ||
+			    (ndm->ndm_family == AF_INET6 && dst_len != 16)) {
+				continue;
+			}
+			apmon_mac_format(lladdr, mac);
+
+			for (i = 0; i < gw->route_count; i++) {
+				if (gw->routes[i].oif == ndm->ndm_ifindex &&
+				    gw->routes[i].family == ndm->ndm_family &&
+				    memcmp(gw->routes[i].addr, dst, dst_len) == 0) {
+					if (!is_gw_mac_on_bridge(gw, gw->routes[i].bridge, mac) &&
+					    gw->gw_mac_count < MAX_GW_MACS) {
+						snprintf(gw->gw_macs[gw->gw_mac_count].bridge, IFNAMSIZ, "%s",
+							 gw->routes[i].bridge);
+						snprintf(gw->gw_macs[gw->gw_mac_count].mac, 18, "%s", mac);
+						gw->gw_mac_count++;
+					}
+				}
+			}
+
+			if (coll_family == ndm->ndm_family && memcmp(coll_addr, dst, dst_len) == 0) {
+				mac_set_add(&gw->peer_node_macs, mac);
+			}
+			if (have_router_ula && ndm->ndm_family == AF_INET6 &&
+			    memcmp(router_ula_addr, dst, 16) == 0) {
+				mac_set_add(&gw->peer_node_macs, mac);
+			}
+		}
+	}
+	close(fd);
+}
+
+static int port_in_list(char list[][16], int count, const char *port)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (strcmp(list[i], port) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+struct bridge_port_info {
+	unsigned int port_no;
+	char name[IFNAMSIZ];
+	int is_wired;
+	int is_uplink;
+	int is_shared;
+	int forced_include;
+	int forced_ignore;
+};
+
+static int load_bridge_ports(struct apmond *a, const char *bridge, const struct link_kinds *lk,
+			     struct bridge_port_info *ports, int max)
+{
+	char path[512];
+	char line[32];
+	struct dirent *de;
+	DIR *d;
+	int count = 0;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/brif", bridge);
+	d = opendir(path);
+	if (d == NULL) {
+		return 0;
+	}
+	while ((de = readdir(d)) != NULL && count < max) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		snprintf(path, sizeof(path), "/sys/class/net/%s/brif/%s/port_no", bridge, de->d_name);
+		if (read_line(path, line, sizeof(line)) != 0) {
+			continue;
+		}
+		memset(&ports[count], 0, sizeof(ports[count]));
+		ports[count].port_no = (unsigned int)strtoul(line, NULL, 0);
+		snprintf(ports[count].name, IFNAMSIZ, "%s", de->d_name);
+		ports[count].forced_ignore = port_in_list(a->cfg.wired_ignore_ports,
+							  a->cfg.wired_ignore_port_count, de->d_name);
+		ports[count].forced_include = port_in_list(a->cfg.wired_ports,
+							   a->cfg.wired_port_count, de->d_name);
+		ports[count].is_wired = is_wired_client_port(de->d_name, lk, 0);
+		count++;
+	}
+	closedir(d);
+	return count;
+}
+
+static struct bridge_port_info *find_bridge_port(struct bridge_port_info *ports, int count, unsigned int port_no)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (ports[i].port_no == port_no) {
+			return &ports[i];
+		}
+	}
+	return NULL;
+}
+
+static void scan_bridge_wired(struct apmond *a, const char *bridge, const char *default_bridge,
+			      const struct link_kinds *lk, const struct gw_info *gw,
+			      const struct mac_set *local_macs, struct wifi_macs *macs,
+			      struct apmon_json *clients, uint64_t now_ms)
+{
+	char path[128];
+	FILE *f;
+	struct fdb_entry *entries = NULL;
+	size_t count = 0;
+	size_t cap = 0;
+	struct fdb_entry e;
+	struct bridge_port_info ports[MAX_BRIDGE_PORTS];
+	int port_count;
+	int found_uplink = 0;
+	int is_default_bridge = (strcmp(bridge, default_bridge) == 0);
+	int has_gw_route = bridge_has_gw_route(gw, bridge);
+	int conservative;
+	struct mac_set emitted;
+	size_t i;
 
 	snprintf(path, sizeof(path), "/sys/class/net/%s/brforward", bridge);
 	f = fopen(path, "rb");
 	if (f == NULL) {
 		return;
 	}
-
 	while (fread(&e, sizeof(e), 1, f) == 1) {
-		uint8_t id[APMON_ID_LEN];
-		char mac[18];
-		char port[IFNAMSIZ] = "";
-		int speed;
-		unsigned int port_no = ((unsigned int)e.port_hi << 8) | e.port_no;
-		int64_t age_ms = (int64_t)e.ageing_timer_value * 10;
-
 		if (e.is_local) {
 			continue;
 		}
+		if (count == cap) {
+			size_t ncap = cap == 0 ? 64 : cap * 2;
+			struct fdb_entry *ne = realloc(entries, ncap * sizeof(*entries));
 
-		memcpy(id, e.mac, APMON_ID_LEN);
-		apmon_mac_format(id, mac);
-		port_name(bridge, port_no, port, sizeof(port));
+			if (ne == NULL) {
+				break;
+			}
+			entries = ne;
+			cap = ncap;
+		}
+		entries[count++] = e;
+	}
+	fclose(f);
 
-		if (is_wifi_mac_or_if(macs, mac, port)) {
+	if (count == 0) {
+		free(entries);
+		return;
+	}
+
+	port_count = load_bridge_ports(a, bridge, lk, ports, MAX_BRIDGE_PORTS);
+
+	/* Pass 1: find the uplink port (gateway MAC) and shared ports (other apmond nodes) */
+	for (i = 0; i < count; i++) {
+		unsigned int port_no = ((unsigned int)entries[i].port_hi << 8) | entries[i].port_no;
+		struct bridge_port_info *p = find_bridge_port(ports, port_count, port_no);
+		char mac[18];
+
+		if (p == NULL) {
 			continue;
 		}
+		apmon_mac_format(entries[i].mac, mac);
+		if (is_gw_mac_on_bridge(gw, bridge, mac)) {
+			p->is_uplink = 1;
+			found_uplink = 1;
+		}
+		if (!mac_set_has(local_macs, mac) &&
+		    (apmond_collector_is_node_mac(mac) || mac_set_has(&gw->peer_node_macs, mac))) {
+			p->is_shared = 1;
+		}
+	}
 
-		/* Skip MACs learned over a wireless port (eg an 802.11s mesh backhaul).
-		 * They are remote, Wi-Fi clients come from nl80211 instead */
-		if (is_wireless_port(port)) {
+	/*
+	 * If no gateway was found at all, keep today's behaviour for the option device bridge
+	 * and be conservative on other bridges. Likewise, if a non-default bridge carries a
+	 * default route whose gateway MAC has not resolved to a port yet, wait rather than
+	 * claiming the upstream LAN. Explicit wired_port entries still apply.
+	 */
+	conservative = !is_default_bridge && (!gw->has_any_gateway || (has_gw_route && !found_uplink));
+	emitted.count = 0;
+
+	/* Pass 2: emit wired clients learned on physical client ports */
+	for (i = 0; i < count; i++) {
+		unsigned int port_no = ((unsigned int)entries[i].port_hi << 8) | entries[i].port_no;
+		struct bridge_port_info *p = find_bridge_port(ports, port_count, port_no);
+		char mac[18];
+		int speed;
+		int64_t age_ms = (int64_t)entries[i].ageing_timer_value * 10;
+
+		if (p == NULL) {
 			continue;
 		}
+		apmon_mac_format(entries[i].mac, mac);
+		if (is_wifi_mac_or_if(macs, mac, p->name)) {
+			continue;
+		}
+		if (mac_set_has(local_macs, mac) || mac_set_has(&emitted, mac)) {
+			continue;
+		}
+		if (p->forced_ignore) {
+			continue;
+		}
+		if (!p->forced_include) {
+			if (conservative || p->is_uplink || !p->is_wired) {
+				continue;
+			}
+		}
 
+		mac_set_add(&emitted, mac);
 		apmon_json_open_object(clients, NULL);
 		apmon_json_string(clients, "client_mac", mac);
 		apmon_json_string(clients, "kind", "wired");
 		apmon_json_string(clients, "bridge", bridge);
-		apmon_json_string(clients, "port", port);
-		json_vlan(clients, apmond_port_vlan(port, now_ms));
-		json_vxlan(clients, port, now_ms);
+		apmon_json_string(clients, "port", p->name);
+		apmon_json_bool(clients, "shared", p->is_shared);
+		json_vlan(clients, apmond_port_vlan(p->name, now_ms));
+		json_vxlan(clients, p->name, now_ms);
 
-		speed = link_speed(port, now_ms);
+		speed = link_speed(p->name, now_ms);
 		if (speed > 0) {
 			apmon_json_int(clients, "speed_mbps", speed);
 		} else {
@@ -1202,7 +1894,43 @@ static void add_wired(struct apmond *a, struct apmon_json *clients, uint64_t now
 		apmon_json_close_object(clients);
 	}
 
-	fclose(f);
+	free(entries);
+}
+
+static void add_wired(struct apmond *a, struct apmon_json *clients, uint64_t now_ms,
+		      struct wifi_macs *macs, const struct mac_set *local_macs)
+{
+	char default_bridge[32];
+	char *dot;
+	struct link_kinds lk;
+	struct gw_info gw;
+	DIR *d;
+	struct dirent *de;
+
+	/* br-lan.10 (VLAN subinterface on a vlan_filtering bridge) -> br-lan */
+	snprintf(default_bridge, sizeof(default_bridge), "%s", a->cfg.device);
+	dot = strchr(default_bridge, '.');
+	if (dot != NULL) {
+		*dot = '\0';
+	}
+
+	rtnetlink_link_kinds(&lk);
+	collect_gateways_and_peers(a, &gw);
+
+	d = opendir("/sys/class/net");
+	if (d == NULL) {
+		return;
+	}
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		if (!is_bridge_dev(de->d_name)) {
+			continue;
+		}
+		scan_bridge_wired(a, de->d_name, default_bridge, &lk, &gw, local_macs, macs, clients, now_ms);
+	}
+	closedir(d);
 }
 
 
@@ -1213,9 +1941,13 @@ char *apmond_build_report(struct apmond *a, uint64_t now_ms)
 	struct apmon_json j;
 	struct apmon_json clients;
 	struct wifi_macs *macs = calloc(1, sizeof(*macs));
+	struct mac_set local_macs;
+	int i;
 	if (macs == NULL) {
 		return NULL;
 	}
+
+	collect_local_macs(a, &local_macs);
 
 	apmon_json_init(&j);
 	apmon_json_init(&clients);
@@ -1227,10 +1959,16 @@ char *apmond_build_report(struct apmond *a, uint64_t now_ms)
 	apmon_json_int(&j, "interval", a->cfg.interval);
 	add_node(a, &j);
 
+	apmon_json_open_array(&j, "node_macs");
+	for (i = 0; i < local_macs.count; i++) {
+		apmon_json_string(&j, NULL, local_macs.mac[i]);
+	}
+	apmon_json_close_array(&j);
+
 	/* clients are written into their own buffer, then spliced in as an array */
 	apmon_json_open_array(&clients, NULL);
 	add_wifi(a, &j, &clients, now_ms, macs);
-	add_wired(a, &clients, now_ms, macs);
+	add_wired(a, &clients, now_ms, macs, &local_macs);
 	apmon_json_close_array(&clients);
 
 	if (clients.failed) {

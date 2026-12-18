@@ -53,6 +53,37 @@ static int get_int(struct uci_context *ctx, struct uci_section *s, const char *n
 	return (int)n;
 }
 
+static int get_list(struct uci_context *ctx, struct uci_section *s, const char *name,
+		    char out[][16], int max)
+{
+	struct uci_option *o;
+	struct uci_element *e;
+	int n = 0;
+
+	if (s == NULL) {
+		return 0;
+	}
+	o = uci_lookup_option(ctx, s, name);
+	if (o == NULL) {
+		return 0;
+	}
+	if (o->type == UCI_TYPE_LIST) {
+		uci_foreach_element(&o->v.list, e) {
+			if (n >= max) {
+				break;
+			}
+			if (e->name[0] != '\0') {
+				snprintf(out[n], 16, "%s", e->name);
+				n++;
+			}
+		}
+	} else if (o->type == UCI_TYPE_STRING && o->v.string[0] != '\0' && max > 0) {
+		snprintf(out[0], 16, "%s", o->v.string);
+		n = 1;
+	}
+	return n;
+}
+
 /* The -c confdir the daemon was started with, for the debuglevel option below */
 static const char *loaded_confdir;
 
@@ -101,6 +132,9 @@ int apmond_config_load(struct apmond_config *cfg, const char *confdir)
 	cfg->router_takeover_misses = get_int(ctx, s, "router_takeover_misses", 3, 1, 100);
 	cfg->claim_delay_max = get_int(ctx, s, "claim_delay_max", 10, 0, 60);
 	cfg->collector_recheck = get_int(ctx, s, "collector_recheck", 10, 0, 1000);
+	cfg->wired_port_count = get_list(ctx, s, "wired_port", cfg->wired_ports, APMOND_MAX_PORT_LIST);
+	cfg->wired_ignore_port_count = get_list(ctx, s, "wired_ignore_port", cfg->wired_ignore_ports,
+						APMOND_MAX_PORT_LIST);
 
 	uci_free_context(ctx);
 	return 0;

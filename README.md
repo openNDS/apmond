@@ -154,6 +154,38 @@ ending in `RESTART NEEDED` when the installed binary is not the one running. The
 restarts apmond itself on an `apk` upgrade, so this normally shows only after a manual copy.
 Nodes running a 2.0 beta before r13 show these fields as null.
 
+## Wired clients
+
+apmond monitors wired as well as Wi-Fi clients across all access points on a LAN, however
+the access points are linked (cabled, mesh, point-to-point, fibre). On each node it scans
+the bridge forwarding database (fdb) of every bridge, not only `option device` (`br-lan`),
+and reports MACs learned on physical ethernet or DSA client ports:
+
+- **Port types:** Wi-Fi AP/STA and 802.11s mesh interfaces, tunnels (such as `vxlan`, `gre`,
+  `gretap`, `geneve`, `wireguard`), virtual ports and local/self fdb entries are skipped,
+  detected from sysfs (`/sys/class/net/<port>/type`, `phy80211`/`wireless`, `uevent`
+  `DEVTYPE`, `/sys/class/net/<port>/device`) and rtnetlink (`IFLA_INFO_KIND`), including
+  VLAN subinterfaces of physical ethernet ports (such as `eth0.1`).
+- **Uplink port:** the bridge port where the IPv4 or IPv6 default gateway's MAC is learned
+  (resolved via neigh and the bridge fdb) is skipped, so a cabled AP whose uplink port goes
+  back to the main LAN does not claim the whole LAN. On a node whose uplink is on another
+  port (for example a CPE with `br-wan` bridging a wireless backhaul and a physical `wan`
+  port, where a CCTV camera or switch is plugged into `wan`), the gateway is learned on the
+  backhaul port so `wan` is scanned as a client port. When no gateway is found at all, the
+  `option device` bridge keeps its normal scan and other bridges are skipped unless listed
+  in `wired_port`.
+- **Shared ports & collector merge:** a wired client carries `"shared": true` when another
+  apmond node's MAC is learned on the same port. On the collector, a Wi-Fi report always
+  beats any wired report, an apmond node's own MACs are never listed as clients, and when
+  several nodes report the same wired MAC the collector prefers a non-shared port over a
+  shared port, then the freshest sighting.
+- **Ageing:** bridge fdb entries age out after about 300 s of silence, so an idle wired
+  device drops out of the fdb until it sends traffic again (the collector keeps it as stale
+  for `client_stale_timeout`, default 600 s).
+- **Overrides:** both optional and empty by default in `/etc/config/apmond`:
+  `list wired_ignore_port '<ifname>'` skips a port; `list wired_port '<ifname>'` forces a
+  bridge port to be scanned. `option device` continues to work as before.
+
 ## Security: user apmond, CAP_NET_ADMIN only
 
 apmond does not run as root. The package creates user and group `apmond` (468), and

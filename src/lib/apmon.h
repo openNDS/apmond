@@ -389,3 +389,26 @@ const char *apmon_band_name(int freq);
  * factory MAC as text. Returns a malloc'd string (free it), NULL if out of memory.
  */
 char *apmon_wifidetect(const char *labelmac);
+
+/*
+ * Wired bridge-port classification (extra.c):
+ *   arphrd:      /sys/class/net/<if>/type (must be 1 = ARPHRD_ETHER)
+ *   is_wireless: 1 if phy80211 or wireless sysfs directory exists
+ *   devtype:     DEVTYPE= from uevent (NULL or "" if absent)
+ *   link_kind:   IFLA_INFO_KIND from rtnetlink (NULL or "" if absent)
+ *   has_device:  1 if /sys/class/net/<if>/device exists
+ */
+#define APMON_PORT_SKIP  0
+#define APMON_PORT_WIRED 1
+#define APMON_PORT_VLAN  2
+
+int apmon_classify_port(int arphrd, int is_wireless, const char *devtype,
+                        const char *link_kind, int has_device);
+
+/*
+ * Collector client merge decision (extra.c): returns 1 if the incoming sighting should replace
+ * the stored client, 0 to keep the stored client.
+ */
+int apmon_client_prefer_new(int same_node, int cur_active, int cur_is_wifi, int cur_shared,
+                            int64_t cur_last_seen, int new_is_wifi, int new_shared,
+                            int64_t new_last_seen, int64_t now_ms, int64_t stale_timeout_ms);

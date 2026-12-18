@@ -35,6 +35,7 @@ struct client {
 	char mac[18];
 	char node[18];
 	char kind[8];
+	int shared;
 	int64_t last_seen;
 	uint64_t node_report;          /* node->reports when this client was last in that node's report */
 	struct blob_attr *data;        /* the client's table from the report */
@@ -173,11 +174,125 @@ static void clients_prune(uint64_t now_ms)
 	}
 }
 
-static void store_client(struct node *n, struct blob_attr *table, uint64_t now_ms)
+static int table_bool(struct blob_attr *table, const char *name, int def)
+{
+	struct blob_attr *cur;
+	size_t rem;
+
+	blobmsg_for_each_attr(cur, table, rem) {
+		if (strcmp(blobmsg_name(cur), name) != 0) {
+			continue;
+		}
+		if (blobmsg_type(cur) == BLOBMSG_TYPE_BOOL) {
+			return blobmsg_get_bool(cur) ? 1 : 0;
+		}
+	}
+	return def;
+}
+
+static int node_report_has_mac(struct node *n, const char *mac)
+{
+	struct blob_attr *cur;
+	size_t rem;
+
+	if (n->report == NULL) {
+		return 0;
+	}
+	blob_for_each_attr(cur, n->report, rem) {
+		const char *name = blobmsg_name(cur);
+
+		if (strcmp(name, "node_macs") == 0 && blobmsg_type(cur) == BLOBMSG_TYPE_ARRAY) {
+			struct blob_attr *item;
+			size_t irem;
+
+			blobmsg_for_each_attr(item, cur, irem) {
+				if (blobmsg_type(item) == BLOBMSG_TYPE_STRING &&
+				    strcmp(blobmsg_get_string(item), mac) == 0) {
+					return 1;
+				}
+			}
+		} else if (strcmp(name, "radios") == 0 && blobmsg_type(cur) == BLOBMSG_TYPE_ARRAY) {
+			struct blob_attr *radio;
+			size_t rrem;
+
+			blobmsg_for_each_attr(radio, cur, rrem) {
+				struct blob_attr *rf;
+				size_t rfrem;
+
+				if (blobmsg_type(radio) != BLOBMSG_TYPE_TABLE) {
+					continue;
+				}
+				blobmsg_for_each_attr(rf, radio, rfrem) {
+					struct blob_attr *ap;
+					size_t arem;
+
+					if (strcmp(blobmsg_name(rf), "aps") != 0 ||
+					    blobmsg_type(rf) != BLOBMSG_TYPE_ARRAY) {
+						continue;
+					}
+					blobmsg_for_each_attr(ap, rf, arem) {
+						const char *bssid;
+
+						if (blobmsg_type(ap) != BLOBMSG_TYPE_TABLE) {
+							continue;
+						}
+						bssid = table_string(ap, "bssid");
+						if (bssid != NULL && strcmp(bssid, mac) == 0) {
+							return 1;
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static int is_node_mac(const char *mac)
+{
+	struct node *n;
+
+	if (mac == NULL || strlen(mac) != 17) {
+		return 0;
+	}
+	if (avl_find_element(&nodes, mac, (struct node *)NULL, avl) != NULL) {
+		return 1;
+	}
+	avl_for_each_element(&nodes, n, avl) {
+		if (node_report_has_mac(n, mac)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int apmond_collector_is_node_mac(const char *mac)
+{
+	if (apmond.role != ROLE_COLLECTOR) {
+		return 0;
+	}
+	return is_node_mac(mac);
+}
+
+static void prune_node_mac_clients(void)
+{
+	struct client *c;
+	struct client *tmp;
+
+	avl_for_each_element_safe(&clients, c, avl, tmp) {
+		if (is_node_mac(c->mac)) {
+			client_delete(c);
+		}
+	}
+}
+
+static void store_client(struct node *n, struct blob_attr *table, uint64_t now_ms, int forced_shared)
 {
 	const char *mac = table_string(table, "client_mac");
 	const char *kind = table_string(table, "kind");
 	int64_t last_seen = table_int(table, "last_seen", (int64_t)now_ms);
+	int new_is_wifi;
+	int new_shared;
 	struct client *c;
 
 	/* apmond 2.0 betas before r8 sent "mac" */
@@ -188,21 +303,28 @@ static void store_client(struct node *n, struct blob_attr *table, uint64_t now_m
 		return;
 	}
 
-	/* An apmond node seen in a bridge fdb is infrastructure, not a client */
-	if (avl_find_element(&nodes, mac, (struct node *)NULL, avl) != NULL) {
+	/* An apmond node's own MAC(s) seen in a bridge fdb are infrastructure, not a client */
+	if (is_node_mac(mac)) {
 		return;
 	}
 
+	new_is_wifi = strcmp(kind, "wifi") == 0;
+	new_shared = (!new_is_wifi) && (forced_shared || table_bool(table, "shared", 0));
 	c = avl_find_element(&clients, mac, c, avl);
 
-	/* Wired sightings of a Wi-Fi client (via the uplink port) do not replace its Wi-Fi entry */
-	if (c != NULL && strcmp(kind, "wired") == 0 && strcmp(c->kind, "wifi") == 0) {
+	if (c != NULL) {
+		int same_node = strcmp(c->node, n->id) == 0;
+		int cur_active = client_is_active(c);
+		int cur_is_wifi = strcmp(c->kind, "wifi") == 0;
 		int64_t limit = (int64_t)apmond.cfg.client_stale_timeout * 1000;
 
-		if ((int64_t)now_ms - c->last_seen < limit) {
+		if (!apmon_client_prefer_new(same_node, cur_active, cur_is_wifi, c->shared, c->last_seen,
+					     new_is_wifi, new_shared, last_seen, (int64_t)now_ms, limit)) {
 			return;
 		}
 	}
+
+	int moved = 0;
 
 	if (c == NULL) {
 		c = calloc(1, sizeof(*c));
@@ -212,14 +334,17 @@ static void store_client(struct node *n, struct blob_attr *table, uint64_t now_m
 		snprintf(c->mac, sizeof(c->mac), "%s", mac);
 		c->avl.key = c->mac;
 		avl_insert(&clients, &c->avl);
+		moved = 1;
 	} else if (strcmp(c->node, n->id) != 0 && c->node[0] != '\0') {
 		LOG_INFO_("client %s moved from %s to %s", mac, c->node, n->id);
 		send_event("apmond.client.roam", "client_mac", mac, "from", c->node, "to", n->id);
+		moved = 1;
 	}
 
 	snprintf(c->node, sizeof(c->node), "%s", n->id);
 	snprintf(c->kind, sizeof(c->kind), "%s", kind);
-	if (last_seen > c->last_seen) {
+	c->shared = new_shared;
+	if (moved || last_seen > c->last_seen) {
 		c->last_seen = last_seen;
 	}
 	c->node_report = n->reports;
@@ -280,17 +405,82 @@ static int store_report(const struct apmon_header *h, const char *json, const ch
 	free(n->report);
 	n->report = blob_memdup(b.head);
 
+	prune_node_mac_clients();
+
 	blob_for_each_attr(cur, b.head, rem) {
 		struct blob_attr *entry;
 		size_t erem;
+		char shared_br[32][32];
+		char shared_port[32][16];
+		int shared_count = 0;
 
 		if (strcmp(blobmsg_name(cur), "clients") != 0 || blobmsg_type(cur) != BLOBMSG_TYPE_ARRAY) {
 			continue;
 		}
+
+		/* If another apmond node's MAC was reported on (bridge, port), that port is shared */
 		blobmsg_for_each_attr(entry, cur, erem) {
-			if (blobmsg_type(entry) == BLOBMSG_TYPE_TABLE) {
-				store_client(n, entry, now_ms);
+			const char *mac;
+			const char *kind;
+			const char *br;
+			const char *port;
+			int i;
+			int dup = 0;
+
+			if (blobmsg_type(entry) != BLOBMSG_TYPE_TABLE) {
+				continue;
 			}
+			kind = table_string(entry, "kind");
+			if (kind == NULL || strcmp(kind, "wired") != 0) {
+				continue;
+			}
+			mac = table_string(entry, "client_mac");
+			if (mac == NULL) {
+				mac = table_string(entry, "mac");
+			}
+			if (mac == NULL || !is_node_mac(mac) || strcmp(mac, n->id) == 0) {
+				continue;
+			}
+			br = table_string(entry, "bridge");
+			port = table_string(entry, "port");
+			if (br == NULL || port == NULL || shared_count >= 32) {
+				continue;
+			}
+			for (i = 0; i < shared_count; i++) {
+				if (strcmp(shared_br[i], br) == 0 && strcmp(shared_port[i], port) == 0) {
+					dup = 1;
+					break;
+				}
+			}
+			if (!dup) {
+				snprintf(shared_br[shared_count], sizeof(shared_br[0]), "%s", br);
+				snprintf(shared_port[shared_count], sizeof(shared_port[0]), "%s", port);
+				shared_count++;
+			}
+		}
+
+		blobmsg_for_each_attr(entry, cur, erem) {
+			int forced_shared = 0;
+
+			if (blobmsg_type(entry) != BLOBMSG_TYPE_TABLE) {
+				continue;
+			}
+			if (shared_count > 0) {
+				const char *br = table_string(entry, "bridge");
+				const char *port = table_string(entry, "port");
+				int i;
+
+				if (br != NULL && port != NULL) {
+					for (i = 0; i < shared_count; i++) {
+						if (strcmp(shared_br[i], br) == 0 &&
+						    strcmp(shared_port[i], port) == 0) {
+							forced_shared = 1;
+							break;
+						}
+					}
+				}
+			}
+			store_client(n, entry, now_ms, forced_shared);
 		}
 	}
 
@@ -1156,6 +1346,10 @@ static void add_client(struct client *c, struct node *n, uint64_t now, int with_
 
 	blobmsg_for_each_attr(cur, c->data, rem) {
 		if (apmon_client_ordered_field(blobmsg_name(cur))) {
+			continue;
+		}
+		if (strcmp(blobmsg_name(cur), "shared") == 0) {
+			blobmsg_add_u8(&bb, "shared", (uint8_t)c->shared);
 			continue;
 		}
 		blobmsg_add_blob(&bb, cur);

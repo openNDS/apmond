@@ -51,6 +51,11 @@ struct apmond_config {
 	int router_takeover_misses;
 	int claim_delay_max;
 	int collector_recheck;
+#define APMOND_MAX_PORT_LIST 32
+	char wired_ports[APMOND_MAX_PORT_LIST][16];
+	int wired_port_count;
+	char wired_ignore_ports[APMOND_MAX_PORT_LIST][16];
+	int wired_ignore_port_count;
 };
 
 enum apmond_role {
@@ -177,6 +182,7 @@ void apmond_ubus_init(void);
 void apmond_collector_stop(void);
 void apmond_collector_housekeeping(void);
 void apmond_collector_check_netdev(void);
+int apmond_collector_is_node_mac(const char *mac);
 
 /* http_client.c */
 int apmond_http_post(const char *host, int port, const char *path, const uint8_t *body, size_t len,
