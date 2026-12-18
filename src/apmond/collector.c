@@ -1250,6 +1250,33 @@ static void add_node_fields(struct node *n, uint64_t now)
 	blobmsg_close_array(&bb, arr);
 }
 
+/*
+ * The node and client lists live on the collector only. When this node is not the collector,
+ * say so in the reply, with the collector address, so "apmond nodes / node / clients" and
+ * ubus callers can tell an empty list from "ask the collector". The collector's replies are
+ * unchanged. add_role is 0 for "node", whose reply is one node and already has that node's role.
+ */
+static void add_not_collector(const char *list, int add_role)
+{
+	char note[160];
+
+	if (apmond.role == ROLE_COLLECTOR) {
+		return;
+	}
+	if (add_role) {
+		blobmsg_add_string(&bb, "role", role_name());
+	}
+	if (apmond.role == ROLE_SENDER && apmond.collector_addr[0] != '\0') {
+		blobmsg_add_string(&bb, "collector", apmond.collector_addr);
+		snprintf(note, sizeof(note), "not the collector; the %s is on the collector at %s",
+			 list, apmond.collector_addr);
+	} else {
+		snprintf(note, sizeof(note), "not the collector; the %s is on the collector",
+			 list);
+	}
+	blobmsg_add_string(&bb, "note", note);
+}
+
 static int ubus_nodes(struct ubus_context *ctx, struct ubus_object *obj, struct ubus_request_data *req,
 		      const char *method, struct blob_attr *msg)
 {
@@ -1279,6 +1306,7 @@ static int ubus_nodes(struct ubus_context *ctx, struct ubus_object *obj, struct 
 	}
 	blobmsg_close_array(&bb, arr);
 	free(list);
+	add_not_collector("node list", 1);
 	ubus_send_reply(ctx, req, bb.head);
 	return 0;
 }
@@ -1313,6 +1341,13 @@ static int ubus_node(struct ubus_context *ctx, struct ubus_object *obj, struct u
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	}
 	n = avl_find_element(&nodes, blobmsg_get_string(tb[NODE_ID]), n, avl);
+	/* not the collector: no node to show, answer with the hint instead of "not found" */
+	if ((n == NULL || n->report == NULL) && apmond.role != ROLE_COLLECTOR) {
+		blob_buf_init(&bb, 0);
+		add_not_collector("node list", 1);
+		ubus_send_reply(ctx, req, bb.head);
+		return 0;
+	}
 	if (n == NULL || n->report == NULL) {
 		return UBUS_STATUS_NOT_FOUND;
 	}
@@ -1320,6 +1355,7 @@ static int ubus_node(struct ubus_context *ctx, struct ubus_object *obj, struct u
 	clients_prune(now);
 	blob_buf_init(&bb, 0);
 	add_node_fields(n, now);
+	add_not_collector("node list", 0);
 	ubus_send_reply(ctx, req, bb.head);
 	return 0;
 }
@@ -1389,6 +1425,7 @@ static int ubus_clients(struct ubus_context *ctx, struct ubus_object *obj, struc
 	}
 	blobmsg_close_array(&bb, arr);
 	free(list);
+	add_not_collector("client list", 1);
 	ubus_send_reply(ctx, req, bb.head);
 	return 0;
 }

@@ -697,6 +697,29 @@ static void print_node_block(struct blob_attr *n, int *stale)
 	printf("\n");
 }
 
+/*
+ * nodes, node and clients on a node that is not the collector: the reply carries "note"
+ * (see add_not_collector in collector.c). In -t mode print that as one plain line instead of
+ * an empty table; JSON mode prints the reply as it is, so it stays valid JSON.
+ * Returns 1 when the line was printed.
+ */
+static int print_not_collector(struct blob_attr *msg, const char *list)
+{
+	struct blob_attr *note = top_field(msg, "note");
+	struct blob_attr *collector = top_field(msg, "collector");
+
+	if (note == NULL || blobmsg_type(note) != BLOBMSG_TYPE_STRING) {
+		return 0;
+	}
+	if (collector != NULL && blobmsg_type(collector) == BLOBMSG_TYPE_STRING) {
+		printf("Not the collector: the %s is on the collector at %s\n",
+		       list, blobmsg_get_string(collector));
+	} else {
+		printf("Not the collector: the %s is on the collector\n", list);
+	}
+	return 1;
+}
+
 static int show_nodes(const char *method, struct blob_attr *args)
 {
 	struct blob_attr *msg;
@@ -713,6 +736,10 @@ static int show_nodes(const char *method, struct blob_attr *args)
 	}
 	if (!table_mode) {
 		print_json(msg);
+		free(msg);
+		return 0;
+	}
+	if (print_not_collector(msg, "node list")) {
 		free(msg);
 		return 0;
 	}
@@ -818,9 +845,11 @@ static int cmd_clients(const char *node)
 			apmon_table_add(&t, text);
 		}
 	}
-	print_table(&t);
-	if (stale > 0) {
-		printf("* stale: not in its node's latest report, kept until client_stale_timeout\n");
+	if (!print_not_collector(msg, "client list")) {
+		print_table(&t);
+		if (stale > 0) {
+			printf("* stale: not in its node's latest report, kept until client_stale_timeout\n");
+		}
 	}
 	apmon_table_free(&t);
 	free(msg);
@@ -1135,8 +1164,8 @@ static int daemon_pid(void)
 /* apmond status: the ubus status plus "pid", the daemon's host pid (null if unknown) */
 /*
  * r31: a sender always shows its report counters, zeros included, and where lost
- * reports are counted. On stdout with -t; on stderr after the JSON, so that
- * "apmond status" piped to a JSON parser still gets valid JSON.
+ * reports are counted. Printed only with -t (2.0.1beta r4): in JSON mode nothing
+ * follows the JSON, so "apmond status" gives valid JSON on a terminal too.
  */
 static void print_sender_summary(struct blob_attr *status)
 {
@@ -1151,7 +1180,6 @@ static void print_sender_summary(struct blob_attr *status)
 	uint64_t n_failed = 0;
 	uint32_t n_last = 0;
 	uint64_t n_sync_failed = 0;
-	FILE *out = stderr;
 
 	text_of(status, "role", role, sizeof(role));
 	if (strcmp(role, "sender") != 0) {
@@ -1170,11 +1198,13 @@ static void print_sender_summary(struct blob_attr *status)
 		n_sync_failed = blobmsg_get_u64(sync_failed);
 	}
 	text_of(status, "last_error", last_error, sizeof(last_error));
-	apmon_sender_summary(n_sent, n_failed, n_sync_failed, n_last, last_error, line, sizeof(line));
-	if (table_mode) {
-		out = stdout;
+	/* Only in -t mode: in JSON mode nothing may follow the JSON, not even on stderr,
+	 * which a terminal shows right after it. The same counters are in the JSON. */
+	if (!table_mode) {
+		return;
 	}
-	fprintf(out, "%s\n", line);
+	apmon_sender_summary(n_sent, n_failed, n_sync_failed, n_last, last_error, line, sizeof(line));
+	printf("%s\n", line);
 }
 
 static int show_status(void)

@@ -3,6 +3,7 @@ apmond (2.0.1beta)
   * Add - wifidetect: Wi-Fi chipset and capability detection as mesh11sd v7 wifi_chipset_detect JSON, apmond wifidetect and ubus wifidetect, cached and written to /tmp/apmond/wifidetect, not in reports [bluewavenet]
   * Fix - with neither option netdev nor option interface set, a sender puts its node ULA on, and reports ipv4_addresses from, the device that reaches the collector (ULA prefix on-link, else IPv4 default route, else lan), re-checked every interval; a node whose uplink network is bridged into its WAN, such as a CPE, was reporting unreachable lan addresses. PKG_RELEASE 2 [bluewavenet]
   * Change - a sender falls back to the lan IPv4 gateway only after two failed ULA sends in a row, so a single miss such as a collector restart keeps it on the ULA. PKG_RELEASE 3 [bluewavenet]
+  * Change - on a node that is not the collector, nodes, node and clients say so: JSON adds role, collector and note (still valid JSON), -t prints one line naming the collector; node answers with the hint instead of "not found". Fix - "apmond status" on a sender printed the two-line sender summary after the JSON in JSON mode (on stderr, which a terminal shows right after the JSON); it is now printed only with -t. PKG_RELEASE 4 [bluewavenet]
 
  -- Rob White <rob@blue-wave.net>  TODO-DATE
 
